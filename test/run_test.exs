@@ -40,7 +40,8 @@ defmodule Ecdysis.RunTest do
     o = by_id(out)
     assert %{"source" => "record", "state" => "ok", "result" => "1", "session" => "P"} = o["c1"]
     assert o["c2"] == %{"type" => "call", "id" => "c2", "source" => "record", "state" => "eval_error",
-                        "error" => "the REPL died: SIGSEGV", "died" => %{"status" => 139, "signal" => "SIGSEGV"}}
+                        "error" => "the REPL died: SIGSEGV",
+                        "died" => %{"status" => 139, "signal" => "SIGSEGV", "output" => "", "truncated" => false}}
     assert %{"source" => "ecdysis", "state" => "ok", "result" => "3", "session" => "ecdysis/1"} = o["c3"]
     assert %{"source" => "ecdysis", "state" => "ok", "result" => "4"} = o["c4"]
   end
@@ -62,7 +63,7 @@ defmodule Ecdysis.RunTest do
 
     o = by_id(Run.run(rec))
     assert o["c1"]["source"] == "record"
-    assert %{"source" => "ecdysis", "died" => %{"signal" => "SIGSEGV", "status" => 139}} = o["c2"]
+    assert %{"source" => "ecdysis", "died" => %{"signal" => "SIGSEGV", "status" => 139, "output" => "fatal: c2 writes through a null pointer\n"}} = o["c2"]
     assert %{"state" => "ok", "result" => "3", "session" => "ecdysis/2"} = o["c3"]
   end
 
@@ -76,7 +77,8 @@ defmodule Ecdysis.RunTest do
 
     o = by_id(Run.run(rec, max_restarts: 1))
     assert o["c2"]["died"] && o["c3"]["died"]
-    assert o["c4"]["not_evaluated"] =~ "max_restarts 1"
+    assert %{"reason" => "max_restarts", "text" => text} = o["c4"]["not_evaluated"]
+    assert text =~ "max_restarts 1"
   end
 
   test "a hang while ecdysis evaluates: killed at the deadline, session_hung, and on" do
@@ -109,4 +111,37 @@ defmodule Ecdysis.RunTest do
     assert Record.from_lines([%{pass | "format" => 2}, %{"type" => "end"}]) == {:error, {:unsupported_format, 2}}
     assert Record.from_lines([%{"type" => "end"}]) == {:error, :not_a_record}
   end
+
+  test "a death in the record: what the session printed after its last write comes with it" do
+    events = [
+      %{"type" => "send", "session" => 1, "text" => "ok c1 1\n"},
+      %{"type" => "output", "session" => 1, "text" => "XT_BEGIN_c1 ... XT_END_c1\n"},
+      %{"type" => "send", "session" => 1, "text" => "segv c2\n"},
+      %{"type" => "output", "session" => 1, "text" => "==1==ERROR: AddressSanitizer: "},
+      %{"type" => "output", "session" => 1, "text" => "SEGV on unknown address\n"},
+      %{"type" => "exit", "session" => 1, "status" => 1, "signal" => nil}
+    ]
+
+    rec = record([{"c1", "ok c1 1", []}, {"c2", "segv c2", []}], events, [{"c1", ok("1")}, {"c2", @hung}])
+    o = by_id(Run.run(rec))
+    assert o["c2"]["died"] == %{"status" => 1, "signal" => nil, "output" => "==1==ERROR: AddressSanitizer: SEGV on unknown address\n", "truncated" => false}
+  end
+
+  test "a long last output keeps its beginning and its end, the cut counted; a REPL that does not start stops at once, without restarts" do
+    long = "the first words\n" <> String.duplicate("é", 3_000) <> "the last words\n"
+    events = [%{"type" => "send", "session" => 1, "text" => "segv c1\n"}, %{"type" => "output", "session" => 1, "text" => long},
+              %{"type" => "exit", "session" => 1, "status" => 139, "signal" => "SIGSEGV"}]
+    rec = record([{"c1", "segv c1", []}, {"c2", "ok c2 2", []}, {"c3", "ok c3 3", []}], events, [{"c1", @hung}, {"c2", @aborted}, {"c3", @aborted}])
+    rec = %{rec | launch: Map.put(rec.launch, "argv", ["/bin/sh", "-c", "exit 3"])}
+
+    o = by_id(Run.run(rec, output_bytes: 100))
+    assert %{"truncated" => true, "output" => out, "omitted_bytes" => omitted} = o["c1"]["died"]
+    assert String.valid?(out)
+    assert String.starts_with?(out, "the first words\n") and String.ends_with?(out, "the last words\n")
+    assert out =~ "[… #{omitted} bytes left out …]"
+    assert omitted > byte_size(long) - 100 - 10
+    assert %{"reason" => "boot_failed"} = o["c2"]["not_evaluated"]
+    assert o["c3"]["not_evaluated"] == o["c2"]["not_evaluated"]
+  end
+
 end

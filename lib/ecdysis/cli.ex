@@ -1,10 +1,10 @@
 defmodule Ecdysis.CLI do
-  @moduledoc "`ecdysis <record.jsonl> [--max-restarts N]`: the rows, one JSON object a line, on standard output."
+  @moduledoc "`ecdysis <record.jsonl> [--max-restarts N] [--output-bytes N]`: the rows, one JSON object a line, on standard output."
 
-  @usage "usage: ecdysis <record.jsonl> [--max-restarts N]"
+  @usage "usage: ecdysis <record.jsonl> [--max-restarts N] [--output-bytes N]"
 
   def main(argv) do
-    case OptionParser.parse(argv, strict: [max_restarts: :integer]) do
+    case OptionParser.parse(argv, strict: [max_restarts: :integer, output_bytes: :integer]) do
       {opts, [path], []} ->
         case Ecdysis.Record.load(path) do
           {:ok, rec} ->

@@ -5,7 +5,7 @@
 #   ok ID VALUE        -> ID's result VALUE (and ID's variable is bound)
 #   need REF ID VALUE  -> as `ok` when REF is bound in this process, else an error
 #   fail ID            -> XT_ERROR_ID crash boom
-#   segv ID            -> dies by SIGSEGV, as C code called through a REPL can
+#   segv ID            -> says so, then dies by SIGSEGV, as C code called through a REPL can
 #   hang ID            -> never answers
 #   quit               -> exit 0
 bound=" "
@@ -17,7 +17,7 @@ while IFS= read -r line; do
     ok) result "$2" "$3" ;;
     need) case "$bound" in *" $2 "*) result "$3" "$4" ;; *) echo "XT_ERROR_$3 crash unbound xt_$2" ;; esac ;;
     fail) echo "XT_ERROR_$2 crash boom" ;;
-    segv) kill -SEGV $$ ;;
+    segv) echo "fatal: $2 writes through a null pointer"; kill -SEGV $$ ;;
     hang) sleep 100 ;;
     quit) exit 0 ;;
   esac

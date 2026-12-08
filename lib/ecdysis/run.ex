@@ -17,7 +17,9 @@ defmodule Ecdysis.Run do
   - when the REPL dies, the row is `died` and a new REPL is started for the
     next row; when it hangs past the row's deadline, it is killed, the row
     is `session_hung`, and the same. After `max_restarts` such restarts the
-    rows left are `not_evaluated`
+    rows left are `not_evaluated` (`max_restarts`); a REPL that does not
+    start makes them so at once (`boot_failed`), without counting: it is
+    not tried again row by row
 
   Rows Xipe Totec left out before the pass (`skipped`, no `entry`) come
   after, from the record.
@@ -29,7 +31,7 @@ defmodule Ecdysis.Run do
 
   alias Ecdysis.{Markers, Record, Repl}
 
-  @defaults [max_restarts: 3, deadline_padding_ms: 2_000, boot_timeout_ms: 15_000, exit_wait_ms: 2_000]
+  @defaults [max_restarts: 3, deadline_padding_ms: 2_000, boot_timeout_ms: 15_000, exit_wait_ms: 2_000, output_bytes: 4_096]
 
   @spec run(Record.t(), keyword()) :: [map()]
   def run(%Record{} = rec, opts \\ []) do
@@ -48,7 +50,7 @@ defmodule Ecdysis.Run do
     r = st.rec.results[id]
 
     cond do
-      st.rec.died && st.rec.died.call == id -> put(st, id, died(id, "record", st.rec.died))
+      st.rec.died && st.rec.died.call == id -> put(st, id, died(id, "record", st.rec.died, st.rec.died.output, st.opts))
       r == nil or r["outcome"] == "aborted" -> evaluate(entry, st)
       true -> put(st, id, from_record(id, r))
     end
@@ -117,9 +119,9 @@ defmodule Ecdysis.Run do
           {:ok, st}
         end
 
-      {:died, ending, _} ->
+      {:died, ending, out} ->
         st = %{st | repl: nil, restarts: st.restarts + 1}
-        st = if why == :row, do: put(st, id, died(id, "ecdysis", ending)), else: st
+        st = if why == :row, do: put(st, id, died(id, "ecdysis", ending, out, st.opts)), else: st
         {:lost, limit(st)}
 
       {:hung, _} ->
@@ -132,7 +134,7 @@ defmodule Ecdysis.Run do
 
   defp limit(st) do
     if st.restarts > st.opts[:max_restarts],
-      do: %{st | broken: "the REPL ended #{st.restarts} times (max_restarts #{st.opts[:max_restarts]})"},
+      do: %{st | broken: {"max_restarts", "the REPL ended #{st.restarts} times (max_restarts #{st.opts[:max_restarts]})"}},
       else: st
   end
 
@@ -148,7 +150,9 @@ defmodule Ecdysis.Run do
          :ok <- ready(repl, launch["message"] || %{}, st.opts) do
       {:ok, %{st | repl: repl, n: n}}
     else
-      {:error, reason} -> {:error, %{st | n: n, broken: "the REPL did not start: #{format(reason)}"}}
+      # not counted against max_restarts: a REPL that cannot start will not
+      # start for the next row either
+      {:error, reason} -> {:error, %{st | n: n, broken: {"boot_failed", "the REPL did not start: #{format(reason)}"}}}
     end
   end
 
@@ -218,13 +222,47 @@ defmodule Ecdysis.Run do
   defp error(id, source, text, session),
     do: %{"type" => "call", "id" => id, "source" => source, "state" => "eval_error", "error" => text, "session" => session}
 
-  defp died(id, source, ending) do
+  # `output`: what the REPL printed after the row was written. Over
+  # `output_bytes` (4 KB by default) its beginning and its end are kept,
+  # half each -- a report says what happened first (a sanitizer's `ERROR:`
+  # line) and how it ended last -- with the bytes left out between them
+  # marked and counted (`truncated`, `omitted_bytes`; the whole is in the
+  # record). Given as it is, not read: telling a sanitizer's report from
+  # anything else is not ecdysis's to do
+  defp died(id, source, ending, output, opts) do
     status = ending[:status] || ending["status"]
     signal = ending[:signal] || ending["signal"]
     text = if signal, do: "the REPL died: #{signal}", else: "the REPL died: exit #{status}"
+    output = output || ""
+    keep = opts[:output_bytes]
+    half = div(keep, 2)
+
+    died =
+      if byte_size(output) > keep do
+        head = head(output, half)
+        tail = tail(output, half)
+        omitted = byte_size(output) - byte_size(head) - byte_size(tail)
+        %{"output" => head <> "\n[… #{omitted} bytes left out …]\n" <> tail, "truncated" => true, "omitted_bytes" => omitted}
+      else
+        %{"output" => output, "truncated" => false}
+      end
 
     %{"type" => "call", "id" => id, "source" => source, "state" => "eval_error", "error" => text,
-      "died" => %{"status" => status, "signal" => signal}}
+      "died" => Map.merge(%{"status" => status, "signal" => signal}, died)}
+  end
+
+  # the first / last `n` bytes, not cut inside a UTF-8 character
+  defp head(bin, n) do
+    bin = binary_part(bin, 0, n)
+    drop = bin |> :binary.bin_to_list() |> Enum.reverse() |> Enum.take_while(&(&1 >= 0x80)) |> length()
+    # a whole last character is kept: drop only an unfinished one
+    if drop > 0 and String.valid?(bin), do: bin, else: binary_part(bin, 0, n - drop)
+  end
+
+  defp tail(bin, n) do
+    bin = binary_part(bin, byte_size(bin) - n, n)
+    drop = bin |> :binary.bin_to_list() |> Enum.take_while(&(&1 >= 0x80 and &1 < 0xC0)) |> length()
+    binary_part(bin, drop, byte_size(bin) - drop)
   end
 
   defp skipped(id, ref, why) do
@@ -232,5 +270,6 @@ defmodule Ecdysis.Run do
     if why, do: Map.put(line, "why", why), else: line
   end
 
-  defp not_evaluated(id, why), do: %{"type" => "call", "id" => id, "source" => "ecdysis", "not_evaluated" => why}
+  defp not_evaluated(id, {reason, text}),
+    do: %{"type" => "call", "id" => id, "source" => "ecdysis", "not_evaluated" => %{"reason" => reason, "text" => text}}
 end

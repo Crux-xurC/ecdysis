@@ -5,13 +5,14 @@ defmodule Ecdysis.Record do
   D-eval-record).
 
   Besides the lines themselves, it works out the one thing the record does
-  not say in so many words: which row the REPL died on. Xipe Totec reads a
-  death as a hang -- the row waits out its deadline and is `session_hung`,
-  then the session is killed. So a row is taken to have died when its
+  not say in so many words: which row the REPL died on. Xipe Totec records a
+  death as a hang, `session_hung` (at once since 2026-12-08, nothing
+  killed; before, at the deadline, then the session was killed). So a row is taken to have died when its
   result is `session_hung` and its session has an `exit` *before* any
   `kill` or `interrupt` of that session (the REPL ended by itself). A
   `session_hung` row whose session was killed first really hung, and stays
-  as it is.
+  as it is. The death's `output` is what the session printed after its
+  last `send`.
   """
 
   alias Ecdysis.JSONL
@@ -24,7 +25,7 @@ defmodule Ecdysis.Record do
           entries: [map()],
           launch: map() | nil,
           results: %{String.t() => map()},
-          died: nil | %{call: String.t(), session: integer(), status: term(), signal: String.t() | nil}
+          died: nil | %{call: String.t(), session: integer(), status: term(), signal: String.t() | nil, output: String.t()}
         }
 
   @spec load(Path.t()) :: {:ok, t()} | {:error, term()}
@@ -58,14 +59,24 @@ defmodule Ecdysis.Record do
     }
   end
 
+  # `output`: what the session printed after its last write, up to its end
+  # -- the row's own output, the REPL's last words (a sanitizer's report)
   defp died(lines, results) do
-    {_, death} =
-      Enum.reduce(lines, {MapSet.new(), nil}, fn
-        %{"type" => t, "session" => s}, {stopped, death} when t in ["kill", "interrupt"] ->
-          {MapSet.put(stopped, s), death}
+    {_, death, _} =
+      Enum.reduce(lines, {MapSet.new(), nil, %{}}, fn
+        %{"type" => t, "session" => s}, {stopped, death, since} when t in ["kill", "interrupt"] ->
+          {MapSet.put(stopped, s), death, since}
 
-        %{"type" => "exit", "session" => s} = e, {stopped, death} ->
-          if MapSet.member?(stopped, s), do: {stopped, death}, else: {stopped, death || e}
+        %{"type" => "send", "session" => s}, {stopped, death, since} ->
+          {stopped, death, Map.put(since, s, [])}
+
+        %{"type" => "output", "session" => s, "text" => text}, {stopped, death, since} ->
+          {stopped, death, Map.update(since, s, [text], &[text | &1])}
+
+        %{"type" => "exit", "session" => s} = e, {stopped, death, since} ->
+          if MapSet.member?(stopped, s) or death,
+            do: {stopped, death, since},
+            else: {stopped, Map.put(e, "output", since |> Map.get(s, []) |> Enum.reverse() |> IO.iodata_to_binary()), since}
 
         _, acc ->
           acc
@@ -74,7 +85,7 @@ defmodule Ecdysis.Record do
     hung = Enum.find(Map.values(results), &(&1["outcome"] == "error" and String.starts_with?(&1["error"] || "", "session_hung")))
 
     if death && hung,
-      do: %{call: hung["call"], session: death["session"], status: death["status"], signal: death["signal"]},
+      do: %{call: hung["call"], session: death["session"], status: death["status"], signal: death["signal"], output: death["output"]},
       else: nil
   end
 end
