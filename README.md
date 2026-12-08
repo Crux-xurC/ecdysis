@@ -58,7 +58,9 @@ Apart from the record, ecdysis relies only on the markers the REPL prints (`XT_R
 4. Rows left out before the pass (`result` `skipped`, no `entry`) come last, from the record
 
 The REPL is an OS process in its own process group (erlexec), monitored by ecdysis, so its death is seen the moment it happens. When it
-ends, everything it started goes with it. The restart is not a supervisor's, which would start the same work again: the row the REPL died
+ends, everything it started goes with it: its process group, and -- when the machine has systemd's user instance -- its own systemd scope,
+which also holds the processes that left the group (`setsid`, daemons, a cleared environment), as Xipe Totec does (D-repl-scope).
+`ECDYSIS_SCOPE=off` runs it in its process group only. The restart is not a supervisor's, which would start the same work again: the row the REPL died
 on is not tried again.
 
 ## What it writes

@@ -144,4 +144,22 @@ defmodule Ecdysis.RunTest do
     assert o["c3"]["not_evaluated"] == o["c2"]["not_evaluated"]
   end
 
+
+  test "a REPL that dies leaves nothing running, also a child that left its process group (in a scope)" do
+    if Ecdysis.Scope.available?() do
+      d = "#{7_000_000 + System.unique_integer([:positive])}.5"
+      script = "setsid sleep #{d} & (setsid env -i \"$(command -v sleep)\" #{d} &) ; exec /bin/sh #{@fake}"
+      rec = record([{"c1", "segv c1", []}, {"c2", "segv c2", []}], @segv_then_kill, [{"c1", @hung}, {"c2", @aborted}])
+      rec = %{rec | launch: Map.put(rec.launch, "argv", ["/bin/sh", "-c", script])}
+
+      o = by_id(Run.run(rec))
+      assert o["c2"]["died"]["signal"] == "SIGSEGV"
+      Process.sleep(300)
+      {ps, _} = System.cmd("ps", ["-eo", "args="])
+      left = for l <- String.split(ps, "\n"), String.ends_with?(l, "sleep " <> d), do: l
+      for _ <- left, do: System.cmd("pkill", ["-f", "sleep " <> d])
+      assert left == []
+    end
+  end
+
 end

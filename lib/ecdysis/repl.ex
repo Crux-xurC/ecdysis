@@ -7,21 +7,27 @@ defmodule Ecdysis.Repl do
   and leaves its children running; checked 2026-12-08).
   Its output and its end come to that process as messages; the end is seen
   the moment it happens, with the signal when a signal ended it.
+
+  It also runs in a systemd scope of its own when there is one
+  (`Ecdysis.Scope`), ended with it -- killed, or dead by itself -- so a
+  process that left its group ends too.
   """
 
-  defstruct [:ospid, :pid, :n, bound: MapSet.new()]
+  defstruct [:ospid, :pid, :n, :scope, bound: MapSet.new()]
 
   @sigkill 9
 
   @spec start(map(), pos_integer()) :: {:ok, %__MODULE__{}} | {:error, term()}
   def start(launch, n) do
     {:ok, _} = Application.ensure_all_started(:erlexec)
-    argv = Enum.map(launch["argv"], &String.to_charlist/1)
+    scope = if Ecdysis.Scope.available?(), do: Ecdysis.Scope.new_name()
+    argv = if scope, do: Ecdysis.Scope.wrap(launch["argv"], scope), else: launch["argv"]
+    argv = Enum.map(argv, &String.to_charlist/1)
     env = Enum.map(launch["env"] || %{}, fn {k, v} -> {k, v} end)
     opts = [:stdin, :stdout, :stderr, :monitor, {:group, 0}, :kill_group, {:cd, String.to_charlist(launch["cwd"])}, {:env, env}]
 
     case :exec.run(argv, opts) do
-      {:ok, pid, ospid} -> {:ok, %__MODULE__{ospid: ospid, pid: pid, n: n}}
+      {:ok, pid, ospid} -> {:ok, %__MODULE__{ospid: ospid, pid: pid, n: n, scope: scope}}
       {:error, reason} -> {:error, {:spawn_failed, reason}}
     end
   end
@@ -29,8 +35,9 @@ defmodule Ecdysis.Repl do
   def write(%__MODULE__{ospid: ospid}, text), do: :exec.send(ospid, text)
 
   @doc "Kills the session's whole process group; waits for its end message."
-  def kill(%__MODULE__{ospid: ospid}) do
+  def kill(%__MODULE__{ospid: ospid, scope: scope}) do
     _ = :exec.kill(ospid, @sigkill)
+    Ecdysis.Scope.stop(scope)
 
     receive do
       {:DOWN, ^ospid, :process, _, _} -> :ok
@@ -54,7 +61,7 @@ defmodule Ecdysis.Repl do
   deadline (absolute, monotonic ms). `{:ok, value, output}`,
   `{:died, %{"status", "signal"}, output}` or `{:hung, output}`.
   """
-  def await(%__MODULE__{ospid: ospid}, done?, deadline, buffer \\ "") do
+  def await(%__MODULE__{ospid: ospid} = repl, done?, deadline, buffer \\ "") do
     case done?.(buffer) do
       {:ok, value} ->
         {:ok, value, buffer}
@@ -64,9 +71,11 @@ defmodule Ecdysis.Repl do
 
         receive do
           {tag, ^ospid, bin} when tag in [:stdout, :stderr] ->
-            await(%__MODULE__{ospid: ospid}, done?, deadline, buffer <> bin)
+            await(repl, done?, deadline, buffer <> bin)
 
           {:DOWN, ^ospid, :process, _, reason} ->
+            # the REPL ended: what it left in its scope goes with it
+            Ecdysis.Scope.stop(repl.scope)
             buffer = drain(ospid, buffer)
 
             case done?.(buffer) do
